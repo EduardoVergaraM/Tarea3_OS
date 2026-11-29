@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <ctype.h>
+#include <stdint.h>
 
 typedef enum {//tipos de asignacion
     CONTIGUA = 1,
@@ -37,6 +38,13 @@ typedef struct {
     MecanismoAsignacion mecanismo;
 } Configuracion;
 
+// estructura que representa el disco lógico y su estado durante la simulacion
+typedef struct {
+    Bloque *bloques;      // Puntero al arreglo dinámico de bloques
+    int cantidadBloques;  // Cantidad total de bloques del disco
+    int bloquesLibres;    // Cantidad de bloques disponibles
+} Disco;
+
 
 //Funciones para parsear unidades de medida
 long MB_a_KB(long tamaño) {
@@ -53,7 +61,7 @@ long MB_a_bytes(long tamaño) {
     return KB_a_bytes(MB_a_KB(tamaño));
 }
 
-
+//lógica de verificación de ingreso de enteros, validaciones de rangos y manejo de errores
 long ingresarEntero(long minimo, long maximo) {
 
     char entrada[128];
@@ -101,11 +109,6 @@ long ingresarEntero(long minimo, long maximo) {
         return valor;
     }
 }
-
-
-// ==================================================
-// SELECCION DEL MECANISMO DE ASIGNACION
-// ==================================================
 
 MecanismoAsignacion seleccionarMecanismo(void) {
 
@@ -178,49 +181,92 @@ Configuracion ingresarConfiguracion(void) {
     return config;
 }
 
+//Con la configuracion ya definida, se creará una estructura disco para poder actualizar constantemente el estado del disco durante la simulacion sin perder los parámetros iniciales
+Disco inicializarDisco(Configuracion config) {
+
+    Disco disco;
+
+    // Se obtiene la cantidad total de bloques desde la configuración inicial del programa
+    disco.cantidadBloques = config.cantidadBloques;
+
+    disco.bloquesLibres = disco.cantidadBloques; // todos los bloques se encuentran libres al inicio
+
+    // Se verifica que la cantidad de memoria solicitada no genere un desbordamiento numérico
+    if ((size_t) disco.cantidadBloques > SIZE_MAX / sizeof(Bloque)) {
+
+        printf("Error: desbordamiento en el tamaño de memoria solicitado.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    // Se reserva memoria para el arreglo dinámico de bloques
+    disco.bloques = malloc(disco.cantidadBloques * sizeof(Bloque));
+
+    // Se verifica que la reserva de memoria haya sido exitosa
+    if (disco.bloques == NULL) {
+
+        printf("Error: no se pudo reservar memoria para el disco.\n");
+        exit(EXIT_FAILURE);
+    }
+
+    // Se inicializan los atributos de cada bloque del disco
+    for (int i = 0; i < disco.cantidadBloques; i++) {
+
+        disco.bloques[i].libre = true;
+        disco.bloques[i].tipo = SIN_ASIGNAR;
+        disco.bloques[i].idArchivo = 0;
+        disco.bloques[i].bytesUtilizados = 0;
+    }
+
+    // Se retorna el disco inicializado
+    return disco;
+}
+
+//Con esta función se liberará la memoria reservada para el disco y se restablecerán los atributos de la estructura Disco a sus valores iniciales
+void liberarDisco(Disco *disco) {
+
+    // Se libera la memoria reservada para el arreglo de bloques
+    free(disco->bloques);
+
+    // Se establece el puntero en NULL para evitar que siga apuntando a una dirección de memoria liberada
+    disco->bloques = NULL;
+
+    // Se restablecen los atributos de la estructura Disco
+    disco->cantidadBloques = 0;
+    disco->bloquesLibres = 0;
+}
+
 
 //Main de ejemplo
 int main(void) {
 
+    //ingreso y validación de parámetros
     Configuracion config = ingresarConfiguracion();
 
+    // creación e inicialización del disco lógico
+    Disco disco = inicializarDisco(config);
+
     printf("\n========================================\n");
-    printf("       CONFIGURACION DEL PROGRAMA\n");
+    printf("         ESTADO INICIAL DEL DISCO\n");
     printf("========================================\n");
 
-    printf("Tamaño del disco: %ld bytes\n",
-           config.tamDisco);
+    printf("Tamaño del disco: %ld bytes\n", config.tamDisco);
 
-    printf("Tamaño del bloque: %ld bytes\n",
-           config.tamBloque);
+    printf("Tamaño del bloque: %ld bytes\n", config.tamBloque);
 
-    printf("Cantidad de bloques: %d\n",
-           config.cantidadBloques);
+    printf("Bloques totales: %d\n", disco.cantidadBloques);
 
-    printf("Tamaño minimo de archivo: %ld bytes\n",
-           config.tamMinArchivo);
+    printf("Bloques libres: %d\n", disco.bloquesLibres);
 
-    printf("Tamaño maximo de archivo: %ld bytes\n",
-           config.tamMaxArchivo);
+    printf("Bloques ocupados: %d\n",
+           disco.cantidadBloques - disco.bloquesLibres);
 
-    printf("Mecanismo de asignacion: ");
-
-    switch (config.mecanismo) {
-
-        case CONTIGUA:
-            printf("Contigua\n");
-            break;
-
-        case ENLAZADA:
-            printf("Enlazada\n");
-            break;
-
-        case INDEXADA:
-            printf("Indexada\n");
-            break;
-    }
+    printf("Memoria reservada para el arreglo: %zu bytes\n",
+           disco.cantidadBloques * sizeof(Bloque));
 
     printf("========================================\n");
+
+    // Se libera la memoria utilizada por el disco
+    liberarDisco(&disco);
 
     return 0;
 }
