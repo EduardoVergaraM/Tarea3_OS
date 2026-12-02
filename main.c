@@ -6,6 +6,8 @@
 #include <ctype.h>
 #include <stdint.h>
 
+#define TAM_PUNTERO 8 // costo en bytes de cada referencia del disco simulado
+
 typedef enum {//tipos de asignacion
     CONTIGUA = 1,
     ENLAZADA = 2,
@@ -44,6 +46,26 @@ typedef struct {
     int cantidadBloques;  // Cantidad total de bloques del disco
     int bloquesLibres;    // Cantidad de bloques disponibles
 } Disco;
+
+typedef struct {
+    int idArchivo;               // ID unico, nunca se reutiliza y el  ID0 esta reservado para espacios que estén libres
+    long tamArchivo;             // tamaño del archivo en bytes
+    int bloqueInicial;           // contigua: primer bloque de datos. -1 mientras no este asignado
+    int cantidadBloquesDatos;    // bloques que almacenan datos del archivo
+    int cantidadBloquesIndice;   // bloques indice, solo se usa para la asinación indexada, mientras no este asignado es 0
+    int cantidadBloquesAsignados;// total de bloques asignados al archivo, incluyendo los bloques índice para la asignación indexada
+} Archivo;
+
+typedef struct {
+    long datos; //bloques regulares necesarios 
+    long indice; //bloques tipo indice necesarios
+} BloquesNecesarios; //solo sirve para guardar la cantidad de bloques necesarios que se usarán posteriormente para ver si estos pueden ser asignados o no en función del tipo de asignación elegido 
+
+typedef enum {
+    ASIG_OK = 0,                 // los bloques si alcanzan
+    ASIG_SIN_ESPACIO,            // los bloques libres totales no alcanzan
+    ASIG_FRAGMENTACION_EXTERNA   // alcanzan en total, pero no existe un hueco contiguo suficiente
+} ResultadoAsignacion;
 
 
 //Funciones para parsear unidades de medida
@@ -219,6 +241,181 @@ Disco inicializarDisco(Configuracion config) {
 
     // Se retorna el disco inicializado
     return disco;
+}
+//Se encarga de asignar los valores poder defecto de un archivo
+Archivo inicializarArchivo(int id, long tamArchivo) {
+ 
+    Archivo archivo;
+ 
+    archivo.idArchivo = id;
+    archivo.tamArchivo = tamArchivo;
+    archivo.bloqueInicial = -1; //se inicia en -1 porque todavía no se asigna ningún bloque al archivo
+    archivo.cantidadBloquesDatos = 0;
+    archivo.cantidadBloquesIndice = 0;
+    archivo.cantidadBloquesAsignados = 0;
+ 
+    return archivo;
+}
+
+//FUnción que divide y aproxima hacia arriba en caso de que el resultado de decimal
+static long divisionTecho(long a, long b) {
+ 
+    long cociente = a / b;
+ 
+    if (a % b != 0) {
+        cociente++;
+    }
+ 
+    return cociente;
+}
+
+
+//Calcula la cantidad de bloques necesarios de cada tipo, pero no revisa si es que estos logran ser asignados en el disco como tal
+BloquesNecesarios calcularBloquesNecesarios(const Configuracion *config, long tamArchivo) {
+ 
+    BloquesNecesarios necesarios;
+ 
+    switch (config->mecanismo) {//se calcula la cantidad de bloques necesarios en función del tipo de asignación elegida
+ 
+        case ENLAZADA:
+            necesarios.datos = divisionTecho(tamArchivo, config->tamBloque - TAM_PUNTERO);
+            necesarios.indice = 0;
+            break;
+ 
+        case INDEXADA: {
+            long referenciasPorIndice = config->tamBloque / TAM_PUNTERO - 1;
+            necesarios.datos = divisionTecho(tamArchivo, config->tamBloque);
+            necesarios.indice = divisionTecho(necesarios.datos, referenciasPorIndice);
+            break;
+        }
+ 
+        case CONTIGUA:
+        default:
+            necesarios.datos = divisionTecho(tamArchivo, config->tamBloque);
+            necesarios.indice = 0;
+            break;
+    }
+ 
+    return necesarios;
+}
+
+//Se encarga de verificar si hay espacio contiguo para asignar los bloques de un archivo en el disco
+static int buscarEspacioContiguo(const Disco *disco, int n) {
+ 
+    int contador = 0; // cantidad de bloques libres consecutivos encontrados hasta ahora
+ 
+    for (int i = 0; i < disco->cantidadBloques; i++) {
+ 
+        if (disco->bloques[i].libre) {
+ 
+            contador++;
+ 
+            // el contador llegó al tamaño pedido por lo que el hueco empieza n-1 bloques atrás
+            if (contador == n) {
+                return i - n + 1;
+            }
+ 
+        } else {
+            contador = 0; // un bloque ocupado reinicia el contador y la búsqueda del espacio contiguo
+        }
+    }
+ 
+    return -1; //no se encontró espacio contiguo suficiente
+}
+
+//
+ResultadoAsignacion asignarContigua(Disco *disco, Archivo *archivo, long tamBloque, BloquesNecesarios necesarios) {
+ 
+    int n = (int) necesarios.datos; // se carga la cantidad de bloques necesarios
+ 
+    int inicio = buscarEspacioContiguo(disco, n); //verifica que es posible la asignación
+ 
+    // hay bloques libres suficientes en total, pero repartidos en huecos mas chicos que n
+    if (inicio == -1) {
+        return ASIG_FRAGMENTACION_EXTERNA;
+    }
+ 
+    long restante = archivo->tamArchivo; //se carga la cantidad de bytes disponibles en el archivo
+ 
+    for (int i = inicio; i < inicio + n; i++) {
+ 
+        // usados guarda la cantidad de bytes restantes en caso de que esta sea menor al tamaño del bloque, en caso contrario, guarda el tamaño del bloque directamente
+        long usados = (restante < tamBloque) ? restante : tamBloque;
+ 
+        disco->bloques[i].libre = false;
+        disco->bloques[i].tipo = DATOS;
+        disco->bloques[i].idArchivo = archivo->idArchivo;
+        disco->bloques[i].bytesUtilizados = usados;
+ 
+        restante -= usados;
+    }
+ 
+    disco->bloquesLibres -= n; //se resta la cantidad de bloques libres en el disco
+ 
+    archivo->bloqueInicial = inicio;
+    archivo->cantidadBloquesDatos = n;
+    archivo->cantidadBloquesIndice = 0;
+    archivo->cantidadBloquesAsignados = n;
+ 
+    return ASIG_OK;
+}
+
+//Función general que se encarga de asignar un archivo al disco en función del tipo de asignación que se elegió en la configuración inicial
+ResultadoAsignacion asignarArchivo(Disco *disco, Archivo *archivo, const Configuracion *config) {
+ 
+    BloquesNecesarios necesarios = calcularBloquesNecesarios(config, archivo->tamArchivo); //calcula cantidad de bloques necesarios 
+ 
+    // fallo por falta de espacio: no alcanzan los bloques libres para datos mas indice, estén donde estén
+    if (necesarios.datos + necesarios.indice > disco->bloquesLibres) {//suma los bloques regulares y los de tipo índice
+        return ASIG_SIN_ESPACIO;
+    }
+ 
+    switch (config->mecanismo) {
+ 
+        case CONTIGUA:
+            return asignarContigua(disco, archivo, config->tamBloque, necesarios);
+ 
+        case ENLAZADA:
+        case INDEXADA:
+        default:
+            // Aqui se debería llamar a las funciones necesarias para cada mecanismo de asignación
+            fprintf(stderr, "Error: mecanismo de asignacion aun no implementado.\n");
+            exit(EXIT_FAILURE);
+    }
+}
+
+//función específica para liberar los bloques de un archivo cuando la asignación es contigua
+void liberarContigua(Disco *disco, const Archivo *archivo) {
+ 
+    int fin = archivo->bloqueInicial + archivo->cantidadBloquesAsignados;
+ 
+    for (int i = archivo->bloqueInicial; i < fin; i++) {
+ 
+        disco->bloques[i].libre = true;
+        disco->bloques[i].tipo = SIN_ASIGNAR;
+        disco->bloques[i].idArchivo = 0;
+        disco->bloques[i].bytesUtilizados = 0;
+    }
+ 
+    disco->bloquesLibres += archivo->cantidadBloquesAsignados;
+}
+
+//Función general que libera un archivo en función del tipo de asignación elegida en la configuración inicial
+void liberarArchivo(Disco *disco, const Archivo *archivo, const Configuracion *config) {
+ 
+    switch (config->mecanismo) {
+ 
+        case CONTIGUA:
+            liberarContigua(disco, archivo);
+            break;
+ 
+        case ENLAZADA:
+        case INDEXADA:
+        default:
+            // Aca deberían ir las funciones para liberar un archivo para la asignación enlazada e indexada 
+            fprintf(stderr, "Error: mecanismo de liberacion aun no implementado.\n");
+            exit(EXIT_FAILURE);
+    }
 }
 
 //Con esta función se liberará la memoria reservada para el disco y se restablecerán los atributos de la estructura Disco a sus valores iniciales
