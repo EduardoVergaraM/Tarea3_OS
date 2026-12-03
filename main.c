@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <time.h>   // agregado: srand/time
+#include <unistd.h> // agregado: sleep
 
 #define TAM_PUNTERO 8 // costo en bytes de cada referencia del disco simulado
 
@@ -660,6 +662,438 @@ void liberarDisco(Disco *disco) {
 }
 
 
+/* ====================================================================
+ *  AGREGADOS (no modifican el codigo anterior): puntos 2.4, 2.5 y 2.6
+ *  - 2.4: creacion cada 2 s, y desde los 30 s eliminacion cada 5 s
+ *  - 2.5: acceso a posicion logica, ubicacion fisica y cantidad de accesos
+ *  - 2.6: fragmentacion externa, termino de la simulacion y estadisticas
+ * ==================================================================== */
+
+#define INTERVALO_CREACION  2   // segundos entre la creacion de cada archivo
+#define INICIO_EVENTOS      30  // segundos iniciales sin eliminaciones ni accesos
+#define INTERVALO_EVENTOS   5   // segundos entre eliminaciones y accesos
+#define MAX_BLOQUES_MOSTRAR 12  // limite de bloques impresos por archivo
+
+//Tabla con todos los archivos creados. El ID de un archivo es su posicion + 1 y nunca se reutiliza
+typedef struct {
+    Archivo *archivos;
+    bool *activo;     // true mientras el archivo exista en el disco
+    int capacidad;
+    int cantidad;     // archivos creados en total (activos o eliminados)
+    int activos;      // archivos que siguen en el disco
+} TablaArchivos;
+
+typedef struct {
+    int huecos;       // cantidad de huecos libres contiguos
+    int mayorHueco;   // tamaño (en bloques) del hueco libre mas grande
+    double porcentaje;// % de bloques libres que quedan fuera del hueco mas grande
+} Fragmentacion;
+
+typedef struct {
+    int archivosCreados;
+    int archivosEliminados;
+    long accesosRealizados;
+    long accesosTotales;       // suma de los accesos a disco de todas las busquedas
+    double sumaFragmentacion;  // para promediar el registro de fragmentacion externa
+    long muestrasFragmentacion;
+    double maxFragmentacion;
+} Estadisticas;
+
+static void iniciarTabla(TablaArchivos *tabla) {
+
+    tabla->capacidad = 64;
+    tabla->cantidad = 0;
+    tabla->activos = 0;
+    tabla->archivos = malloc((size_t) tabla->capacidad * sizeof(Archivo));
+    tabla->activo = malloc((size_t) tabla->capacidad * sizeof(bool));
+
+    if (tabla->archivos == NULL || tabla->activo == NULL) {
+        fprintf(stderr, "Error: no se pudo reservar memoria para la tabla de archivos.\n");
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void liberarTabla(TablaArchivos *tabla) {
+
+    free(tabla->archivos);
+    free(tabla->activo);
+    tabla->archivos = NULL;
+    tabla->activo = NULL;
+    tabla->capacidad = tabla->cantidad = tabla->activos = 0;
+}
+
+//Agrega un archivo ya asignado a la tabla, duplicando la capacidad si es necesario
+static void agregarATabla(TablaArchivos *tabla, Archivo archivo) {
+
+    if (tabla->cantidad == tabla->capacidad) {
+
+        int nueva = tabla->capacidad * 2;
+        Archivo *a = realloc(tabla->archivos, (size_t) nueva * sizeof(Archivo));
+        if (a == NULL) {
+            fprintf(stderr, "Error: no se pudo ampliar la tabla de archivos.\n");
+            exit(EXIT_FAILURE);
+        }
+        tabla->archivos = a;
+
+        bool *b = realloc(tabla->activo, (size_t) nueva * sizeof(bool));
+        if (b == NULL) {
+            fprintf(stderr, "Error: no se pudo ampliar la tabla de archivos.\n");
+            exit(EXIT_FAILURE);
+        }
+        tabla->activo = b;
+        tabla->capacidad = nueva;
+    }
+
+    tabla->archivos[tabla->cantidad] = archivo;
+    tabla->activo[tabla->cantidad] = true;
+    tabla->cantidad++;
+    tabla->activos++;
+}
+
+//Entero aleatorio en [minimo, maximo], soporta rangos mas grandes que RAND_MAX
+static long aleatorioEntre(long minimo, long maximo) {
+
+    unsigned long rango = (unsigned long) (maximo - minimo) + 1UL;
+    unsigned long r = ((unsigned long) rand() << 31) ^ (unsigned long) rand();
+
+    return minimo + (long) (r % rango);
+}
+
+//Elige al azar un archivo que siga activo. Retorna su posicion en la tabla o -1 si no hay
+static int elegirArchivoActivo(const TablaArchivos *tabla) {
+
+    if (tabla->activos == 0) {
+        return -1;
+    }
+
+    int objetivo = (int) aleatorioEntre(0, tabla->activos - 1);
+
+    for (int i = 0; i < tabla->cantidad; i++) {
+
+        if (tabla->activo[i]) {
+            if (objetivo == 0) {
+                return i;
+            }
+            objetivo--;
+        }
+    }
+
+    return -1;
+}
+
+// ---------------------------------------------------------------- 2.6
+
+//Calcula la fragmentacion externa: bloques libres que no forman parte del mayor hueco contiguo
+static Fragmentacion calcularFragmentacion(const Disco *disco) {
+
+    Fragmentacion f = {0, 0, 0.0};
+    int racha = 0;
+
+    for (int i = 0; i < disco->cantidadBloques; i++) {
+
+        if (disco->bloques[i].libre) {
+
+            if (racha == 0) {
+                f.huecos++;
+            }
+            racha++;
+
+            if (racha > f.mayorHueco) {
+                f.mayorHueco = racha;
+            }
+
+        } else {
+            racha = 0;
+        }
+    }
+
+    if (disco->bloquesLibres > 0) {
+        f.porcentaje = 100.0 * (double) (disco->bloquesLibres - f.mayorHueco) / (double) disco->bloquesLibres;
+    }
+
+    return f;
+}
+
+static void registrarFragmentacion(Estadisticas *est, Fragmentacion f) {
+
+    est->sumaFragmentacion += f.porcentaje;
+    est->muestrasFragmentacion++;
+
+    if (f.porcentaje > est->maxFragmentacion) {
+        est->maxFragmentacion = f.porcentaje;
+    }
+}
+
+// ---------------------------------------------------------------- seguimiento de bloques
+
+//Muestra donde quedaron los bloques de un archivo segun el mecanismo de asignacion
+static void imprimirUbicacion(const Disco *disco, const Archivo *archivo, const Configuracion *config) {
+
+    int mostrados = 0;
+
+    switch (config->mecanismo) {
+
+        case CONTIGUA:
+            printf("    Ubicacion: bloques %d a %d (contiguos)\n", archivo->bloqueInicial, archivo->bloqueInicial + archivo->cantidadBloquesAsignados - 1);
+            break;
+
+        case ENLAZADA: {
+            printf("    Ubicacion (cadena): ");
+            int actual = archivo->bloqueInicial;
+            while (actual != -1 && mostrados < MAX_BLOQUES_MOSTRAR) {
+                printf("%d -> ", actual);
+                actual = disco->bloques[actual].siguienteBloque;
+                mostrados++;
+            }
+            printf(actual == -1 ? "fin\n" : "... (%d bloques en total)\n", archivo->cantidadBloquesAsignados);
+            break;
+        }
+
+        case INDEXADA: {
+            printf("    Bloques indice: ");
+            int indice = archivo->bloqueInicial;
+            while (indice != -1 && mostrados < MAX_BLOQUES_MOSTRAR) {
+                printf("%d ", indice);
+                indice = disco->bloques[indice].siguienteBloque;
+                mostrados++;
+            }
+            printf("%s\n", indice == -1 ? "" : "...");
+
+            printf("    Bloques de datos (del primer indice): ");
+            const Bloque *primero = &disco->bloques[archivo->bloqueInicial];
+            for (int j = 0; j < primero->cantidadReferencias && j < MAX_BLOQUES_MOSTRAR; j++) {
+                printf("%d ", primero->referencias[j]);
+            }
+            printf("%s\n", primero->cantidadReferencias > MAX_BLOQUES_MOSTRAR ? "..." : "");
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+// ---------------------------------------------------------------- 2.4
+
+//Crea un archivo de tamaño aleatorio dentro del rango. Retorna el resultado de la asignacion
+static ResultadoAsignacion crearArchivo(const Configuracion *config, Disco *disco, TablaArchivos *tabla, Estadisticas *est) {
+
+    long tam = aleatorioEntre(config->tamMinArchivo, config->tamMaxArchivo);
+    Archivo archivo = inicializarArchivo(tabla->cantidad + 1, tam);
+
+    ResultadoAsignacion res = asignarArchivo(disco, &archivo, config);
+
+    if (res != ASIG_OK) {
+
+        BloquesNecesarios n = calcularBloquesNecesarios(config, tam);
+        Fragmentacion f = calcularFragmentacion(disco);
+
+        printf("\n[CREACION FALLIDA] Archivo %d de %ld bytes necesita %ld bloques (%ld de datos + %ld de indice).\n",
+               archivo.idArchivo, tam, n.datos + n.indice, n.datos, n.indice);
+        printf("    Bloques libres: %d | mayor hueco contiguo: %d\n", disco->bloquesLibres, f.mayorHueco);
+        return res;
+    }
+
+    agregarATabla(tabla, archivo);
+    est->archivosCreados++;
+
+    printf("[CREAR] Archivo %d: %ld bytes, %d bloques de datos + %d de indice (libres: %d)\n",
+           archivo.idArchivo, tam, archivo.cantidadBloquesDatos, archivo.cantidadBloquesIndice, disco->bloquesLibres);
+    imprimirUbicacion(disco, &archivo, config);
+
+    return ASIG_OK;
+}
+
+//Elimina un archivo aleatorio y libera sus bloques
+static void eliminarArchivoAleatorio(const Configuracion *config, Disco *disco, TablaArchivos *tabla, Estadisticas *est) {
+
+    int pos = elegirArchivoActivo(tabla);
+
+    if (pos == -1) {
+        printf("[ELIMINAR] No hay archivos para eliminar.\n");
+        return;
+    }
+
+    Archivo *archivo = &tabla->archivos[pos];
+
+    liberarArchivo(disco, archivo, config);
+    tabla->activo[pos] = false;
+    tabla->activos--;
+    est->archivosEliminados++;
+
+    printf("[ELIMINAR] Archivo %d eliminado: %d bloques liberados (libres: %d)\n",
+           archivo->idArchivo, archivo->cantidadBloquesAsignados, disco->bloquesLibres);
+}
+
+// ---------------------------------------------------------------- 2.5
+
+//Localiza el bloque fisico que contiene una posicion logica del archivo y cuenta los accesos a disco
+static int localizarBloque(const Configuracion *config, const Disco *disco, const Archivo *archivo, long posicion, int *bloqueLogico, int *bloqueIndiceUsado, int *accesos) {
+
+    *bloqueIndiceUsado = -1;
+
+    switch (config->mecanismo) {
+
+        case CONTIGUA:
+            // la direccion se calcula directamente: inicio + bloque logico, un solo acceso
+            *bloqueLogico = (int) (posicion / config->tamBloque);
+            *accesos = 1;
+            return archivo->bloqueInicial + *bloqueLogico;
+
+        case ENLAZADA: {
+            // hay que recorrer la cadena desde el primer bloque hasta el que corresponde
+            long capacidad = config->tamBloque - TAM_PUNTERO;
+            *bloqueLogico = (int) (posicion / capacidad);
+
+            int actual = archivo->bloqueInicial;
+            *accesos = 1;
+            for (int i = 0; i < *bloqueLogico; i++) {
+                actual = disco->bloques[actual].siguienteBloque;
+                (*accesos)++;
+            }
+            return actual;
+        }
+
+        case INDEXADA: {
+            // se recorre la cadena de bloques indice y luego se accede al bloque de datos
+            int referenciasPorIndice = (int) (config->tamBloque / TAM_PUNTERO - 1);
+            *bloqueLogico = (int) (posicion / config->tamBloque);
+
+            int numeroIndice = *bloqueLogico / referenciasPorIndice;
+            int dentro = *bloqueLogico % referenciasPorIndice;
+
+            int indice = archivo->bloqueInicial;
+            *accesos = 1;
+            for (int i = 0; i < numeroIndice; i++) {
+                indice = disco->bloques[indice].siguienteBloque;
+                (*accesos)++;
+            }
+
+            *bloqueIndiceUsado = indice;
+            (*accesos)++; // acceso al bloque de datos
+            return disco->bloques[indice].referencias[dentro];
+        }
+
+        default:
+            return -1;
+    }
+}
+
+//Simula el acceso a una posicion logica aleatoria de un archivo aleatorio
+static void accederArchivoAleatorio(const Configuracion *config, const Disco *disco, const TablaArchivos *tabla, Estadisticas *est) {
+
+    int pos = elegirArchivoActivo(tabla);
+
+    if (pos == -1) {
+        printf("[ACCESO] No hay archivos para acceder.\n");
+        return;
+    }
+
+    const Archivo *archivo = &tabla->archivos[pos];
+    long posicion = aleatorioEntre(0, archivo->tamArchivo - 1);
+
+    int bloqueLogico, bloqueIndice, accesos;
+    int fisico = localizarBloque(config, disco, archivo, posicion, &bloqueLogico, &bloqueIndice, &accesos);
+
+    printf("[ACCESO] Archivo %d, posicion logica %ld (bloque logico %d) -> bloque fisico %d", archivo->idArchivo, posicion, bloqueLogico, fisico);
+    if (bloqueIndice != -1) {
+        printf(" (via bloque indice %d)", bloqueIndice);
+    }
+    printf(" | accesos a disco: %d\n", accesos);
+
+    est->accesosRealizados++;
+    est->accesosTotales += accesos;
+}
+
+// ---------------------------------------------------------------- 2.6 estadisticas
+
+static void imprimirEstadisticas(const Configuracion *config, const Disco *disco, const TablaArchivos *tabla, const Estadisticas *est, long segundos) {
+
+    int ocupados = disco->cantidadBloques - disco->bloquesLibres;
+    long bytesUtiles = 0;
+    for (int i = 0; i < disco->cantidadBloques; i++) {
+        bytesUtiles += disco->bloques[i].bytesUtilizados;
+    }
+
+    Fragmentacion f = calcularFragmentacion(disco);
+
+    printf("\n========================================\n");
+    printf("        ESTADISTICAS FINALES\n");
+    printf("========================================\n");
+    printf("Tiempo simulado: %ld segundos\n", segundos);
+    printf("Utilizacion del disco: %d de %d bloques (%.2f%%)\n", ocupados, disco->cantidadBloques,
+           100.0 * (double) ocupados / (double) disco->cantidadBloques);
+    printf("Bytes utiles almacenados (datos, punteros e indices): %ld de %ld (%.2f%%)\n", bytesUtiles, config->tamDisco,
+           100.0 * (double) bytesUtiles / (double) config->tamDisco);
+    printf("Archivos creados: %d\n", est->archivosCreados);
+    printf("Archivos eliminados: %d\n", est->archivosEliminados);
+    printf("Archivos activos al finalizar: %d\n", tabla->activos);
+    printf("Fragmentacion externa final: %.2f%% (%d huecos, mayor hueco: %d bloques)\n", f.porcentaje, f.huecos, f.mayorHueco);
+
+    if (est->muestrasFragmentacion > 0) {
+        printf("Fragmentacion externa promedio: %.2f%% | maxima: %.2f%%\n",
+               est->sumaFragmentacion / (double) est->muestrasFragmentacion, est->maxFragmentacion);
+    }
+
+    if (est->accesosRealizados > 0) {
+        printf("Accesos simulados: %ld | promedio de accesos por busqueda: %.2f\n", est->accesosRealizados,
+               (double) est->accesosTotales / (double) est->accesosRealizados);
+    } else {
+        printf("No se realizaron accesos durante la simulacion.\n");
+    }
+    printf("========================================\n");
+}
+
+// ---------------------------------------------------------------- bucle principal de la simulacion
+
+//Avanza la simulacion de a un segundo y dispara los eventos periodicos hasta que falle una creacion
+void ejecutarSimulacion(const Configuracion *config, Disco *disco) {
+
+    TablaArchivos tabla;
+    Estadisticas est = {0, 0, 0, 0, 0.0, 0, 0.0};
+    long t = 0;
+
+    iniciarTabla(&tabla);
+    srand((unsigned int) time(NULL));
+
+    printf("\nInicio de la simulacion (Ctrl+C para detener).\n");
+
+    while (true) {
+
+        sleep(1);
+        t++;
+
+        if (t % INTERVALO_CREACION == 0) {
+
+            ResultadoAsignacion res = crearArchivo(config, disco, &tabla, &est);
+
+            if (res != ASIG_OK) {
+                printf("    Causa: %s\n", res == ASIG_SIN_ESPACIO ? "no hay espacio suficiente en el disco." : "fragmentacion externa, no existe un hueco contiguo suficiente.");
+                registrarFragmentacion(&est, calcularFragmentacion(disco));
+                break;
+            }
+        }
+
+        if (t > INICIO_EVENTOS && (t - INICIO_EVENTOS) % INTERVALO_EVENTOS == 0) {
+
+            printf("\n--- t = %ld s ---\n", t);
+            eliminarArchivoAleatorio(config, disco, &tabla, &est);
+            accederArchivoAleatorio(config, disco, &tabla, &est);
+
+            Fragmentacion f = calcularFragmentacion(disco);
+            registrarFragmentacion(&est, f);
+            printf("[FRAGMENTACION] externa: %.2f%% (%d huecos, mayor hueco: %d bloques, libres: %d)\n\n",
+                   f.porcentaje, f.huecos, f.mayorHueco, disco->bloquesLibres);
+        }
+
+        fflush(stdout);
+    }
+
+    imprimirEstadisticas(config, disco, &tabla, &est, t);
+    liberarTabla(&tabla);
+}
+
+
 //Main de ejemplo
 int main(void) {
 
@@ -688,6 +1122,9 @@ int main(void) {
            disco.cantidadBloques * sizeof(Bloque));
 
     printf("========================================\n");
+
+    // agregado: simulacion (2.4, 2.5 y 2.6)
+    ejecutarSimulacion(&config, &disco);
 
     // Se libera la memoria utilizada por el disco
     liberarDisco(&disco);
