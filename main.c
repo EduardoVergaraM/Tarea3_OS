@@ -28,6 +28,9 @@ typedef struct {
     TipoBloque tipo;
     int idArchivo; //identifica a que archivo pertenece a cada bloque. ID = 0 si no pertenece a ningun archivo
     long bytesUtilizados;
+    int siguienteBloque;      // indica el siguiente bloque de la cadena en la asignación enlazada, mientas que en la indexada indica el siguiente bloque indice perteneciente a un mismo archivo
+    int *referencias;         // arreglo dinamico con las posiciones de los bloques de datos que referencia (asignación indexada), NULL para el resto
+    int cantidadReferencias;  // cantidad de elementos de referencias (0 si no es un bloque indice)
 } Bloque;
 
 //Contiene la configuracion de la simulacion (disco, bloques y archivos)
@@ -237,6 +240,9 @@ Disco inicializarDisco(Configuracion config) {
         disco.bloques[i].tipo = SIN_ASIGNAR;
         disco.bloques[i].idArchivo = 0;
         disco.bloques[i].bytesUtilizados = 0;
+        disco.bloques[i].siguienteBloque = -1;
+        disco.bloques[i].referencias = NULL;
+        disco.bloques[i].cantidadReferencias = 0;
     }
 
     // Se retorna el disco inicializado
@@ -299,7 +305,7 @@ BloquesNecesarios calcularBloquesNecesarios(const Configuracion *config, long ta
     return necesarios;
 }
 
-//Se encarga de verificar si hay espacio contiguo para asignar los bloques de un archivo en el disco
+//Se encarga de verificar si hay espacio contiguo para asignar los bloques de un archivo en el disco (usa first-fit)
 static int buscarEspacioContiguo(const Disco *disco, int n) {
  
     int contador = 0; // cantidad de bloques libres consecutivos encontrados hasta ahora
@@ -322,6 +328,48 @@ static int buscarEspacioContiguo(const Disco *disco, int n) {
  
     return -1; //no se encontró espacio contiguo suficiente
 }
+
+//busca la primera posición libre a partir de la posición guardada en "desde", si encuentra una retorna la posición, si no, retorna -1
+static int siguienteBloqueLibre(const Disco *disco, int desde) {
+ 
+    for (int i = desde; i < disco->cantidadBloques; i++) {
+ 
+        if (disco->bloques[i].libre) {
+            return i;
+        }
+    }
+ 
+    return -1;
+}
+
+//Obtiene el bloque libre y avanza en uno la posición del cursor para no revisar bloques ya asignados
+static int tomarBloqueLibre(const Disco *disco, int *cursor) {
+ 
+    int posicion = siguienteBloqueLibre(disco, *cursor);
+ 
+    if (posicion == -1) {//En caso de que no encuentre bloques libres 
+        fprintf(stderr, "Error interno: no quedan bloques libres pero bloquesLibres indicaba que si.\n");
+        exit(EXIT_FAILURE);
+    }
+ 
+    *cursor = posicion + 1;
+ 
+    return posicion;
+}
+
+//Marca un bloque como ocupado, le asigna sus parámetros y disminuye la cantidad de bloques libres en el disco
+static void marcarBloque(Disco *disco, int posicion, int idArchivo, TipoBloque tipo, long bytesUtilizados) {
+ 
+    disco->bloques[posicion].libre = false;
+    disco->bloques[posicion].tipo = tipo;
+    disco->bloques[posicion].idArchivo = idArchivo;
+    disco->bloques[posicion].bytesUtilizados = bytesUtilizados;
+ 
+    disco->bloquesLibres--;
+}
+
+
+
 
 //
 ResultadoAsignacion asignarContigua(Disco *disco, Archivo *archivo, long tamBloque, BloquesNecesarios necesarios) {
@@ -360,6 +408,120 @@ ResultadoAsignacion asignarContigua(Disco *disco, Archivo *archivo, long tamBloq
     return ASIG_OK;
 }
 
+//Asigna bloques de manera enlazada de forma dispersa
+ResultadoAsignacion asignarEnlazada(Disco *disco, Archivo *archivo, long tamBloque, BloquesNecesarios necesarios) {
+ 
+    int n = (int) necesarios.datos;
+    long capacidad = tamBloque - TAM_PUNTERO; // bytes de datos que caben en cada bloque restando el tamaño de la referencia al siguiente bloque
+    long restante = archivo->tamArchivo;
+    int cursor = 0;  // posición del cursor para buscar bloques libres
+    int primero = -1; //guarda la posición del primer bloque de la cadena
+    int anterior = -1; //guarda la posición del bloque anterior para poder encadenarlos
+ 
+    for (int k = 0; k < n; k++) {
+ 
+        int actual = tomarBloqueLibre(disco, &cursor); //busca el primer bloque libre usando cursor como punto de partida
+ 
+        long datos = (restante < capacidad) ? restante : capacidad; //determinar la cantidad de bytes que ocupará el bloque actual
+ 
+        marcarBloque(disco, actual, archivo->idArchivo, DATOS, datos + TAM_PUNTERO);
+ 
+        if (anterior == -1) {
+            primero = actual; // primer bloque de la cadena
+        } else {
+            disco->bloques[anterior].siguienteBloque = actual; // el bloque anterior apunta a este
+        }
+ 
+        anterior = actual;
+        restante -= datos;
+    }
+ 
+    archivo->bloqueInicial = primero;
+    archivo->cantidadBloquesDatos = n;
+    archivo->cantidadBloquesIndice = 0;
+    archivo->cantidadBloquesAsignados = n;
+ 
+    return ASIG_OK;
+}
+
+//Función que se encarga de asignar bloques de manera indexada, primero reserva el bloque índice y luego los bloques de datos 
+ResultadoAsignacion asignarIndexada(Disco *disco, Archivo *archivo, long tamBloque, BloquesNecesarios necesarios) {
+ 
+    int cantidadDatos = (int) necesarios.datos; //cantidad de bloques de datos necesarios
+    int cantidadIndices = (int) necesarios.indice; //cantidad de bloques índice necesarios
+    int referenciasPorIndice = (int) (tamBloque / TAM_PUNTERO - 1); //cantidad de referencias que caben en un bloque índice, se le aparta el espacio de una referencia para el puntero al siguiente bloque índice
+    long restante = archivo->tamArchivo;
+    int cursorIndices = 0; //posición del cursor para buscar bloques libres para los bloques índice
+    int cursorDatos = 0; //posición del cursor para buscar bloques libres para los bloques de datos
+    int primero = -1; //guarda la posición del primer bloque índice de la cadena
+    int anterior = -1; //guarda la posición del bloque índice anterior para poder encadenarlos
+ 
+    //se reservan los bloques indice y se encadenan
+    for (int i = 0; i < cantidadIndices; i++) {
+ 
+        int actual = tomarBloqueLibre(disco, &cursorIndices);
+ 
+        marcarBloque(disco, actual, archivo->idArchivo, INDICE, 0);
+ 
+        if (anterior == -1) {
+            primero = actual; // primer bloque indice: es el bloque inicial del archivo
+        } else {
+            disco->bloques[anterior].siguienteBloque = actual;
+        }
+ 
+        anterior = actual;
+    }
+ 
+    //se recorre la cadena de bloques indice y a cada uno se le asignan sus bloques de datos
+    int datosPendientes = cantidadDatos;
+    int indice = primero;
+ 
+    while (indice != -1) {
+ 
+        Bloque *bloqueIndice = &disco->bloques[indice];
+ 
+        int cantidad = (datosPendientes < referenciasPorIndice) ? datosPendientes : referenciasPorIndice;
+ 
+        bloqueIndice->referencias = malloc((size_t) cantidad * sizeof(int));
+ 
+        if (bloqueIndice->referencias == NULL) {
+            fprintf(stderr, "Error: no se pudo reservar memoria para un bloque indice.\n");
+            exit(EXIT_FAILURE);
+        }
+ 
+        bloqueIndice->cantidadReferencias = cantidad;
+ 
+        for (int j = 0; j < cantidad; j++) {
+ 
+            int posicion = tomarBloqueLibre(disco, &cursorDatos);
+ 
+            long usados = (restante < tamBloque) ? restante : tamBloque;
+ 
+            marcarBloque(disco, posicion, archivo->idArchivo, DATOS, usados);
+ 
+            bloqueIndice->referencias[j] = posicion;
+ 
+            restante -= usados;
+        }
+ 
+        bloqueIndice->bytesUtilizados = (long) (cantidad + 1) * TAM_PUNTERO;
+ 
+        datosPendientes -= cantidad;
+ 
+        indice = bloqueIndice->siguienteBloque;
+    }
+ 
+    archivo->bloqueInicial = primero;
+    archivo->cantidadBloquesDatos = cantidadDatos;
+    archivo->cantidadBloquesIndice = cantidadIndices;
+    archivo->cantidadBloquesAsignados = cantidadDatos + cantidadIndices;
+ 
+    return ASIG_OK;
+}
+
+
+
+
 //Función general que se encarga de asignar un archivo al disco en función del tipo de asignación que se elegió en la configuración inicial
 ResultadoAsignacion asignarArchivo(Disco *disco, Archivo *archivo, const Configuracion *config) {
  
@@ -376,12 +538,29 @@ ResultadoAsignacion asignarArchivo(Disco *disco, Archivo *archivo, const Configu
             return asignarContigua(disco, archivo, config->tamBloque, necesarios);
  
         case ENLAZADA:
+            return asignarEnlazada(disco, archivo, config->tamBloque, necesarios);
+ 
         case INDEXADA:
+            return asignarIndexada(disco, archivo, config->tamBloque, necesarios);
+ 
         default:
-            // Aqui se debería llamar a las funciones necesarias para cada mecanismo de asignación
-            fprintf(stderr, "Error: mecanismo de asignacion aun no implementado.\n");
+            fprintf(stderr, "Error: mecanismo de asignacion invalido.\n");
             exit(EXIT_FAILURE);
     }
+}
+
+//función para liberar el arreglo de referencias de un bloque índice y restablecer sus atributos a los valores iniciales
+static void vaciarBloque(Bloque *bloque) {
+ 
+    free(bloque->referencias);
+ 
+    bloque->referencias = NULL;
+    bloque->cantidadReferencias = 0;
+    bloque->siguienteBloque = -1;
+    bloque->libre = true;
+    bloque->tipo = SIN_ASIGNAR;
+    bloque->idArchivo = 0;
+    bloque->bytesUtilizados = 0;
 }
 
 //función específica para liberar los bloques de un archivo cuando la asignación es contigua
@@ -391,14 +570,52 @@ void liberarContigua(Disco *disco, const Archivo *archivo) {
  
     for (int i = archivo->bloqueInicial; i < fin; i++) {
  
-        disco->bloques[i].libre = true;
-        disco->bloques[i].tipo = SIN_ASIGNAR;
-        disco->bloques[i].idArchivo = 0;
-        disco->bloques[i].bytesUtilizados = 0;
+        vaciarBloque(&disco->bloques[i]);
     }
  
     disco->bloquesLibres += archivo->cantidadBloquesAsignados;
 }
+
+//función específica para liberar los bloques de un archivo cuando la asignación es enlazada
+void liberarEnlazada(Disco *disco, const Archivo *archivo) {
+ 
+    int actual = archivo->bloqueInicial;
+ 
+    while (actual != -1) {
+ 
+        int siguiente = disco->bloques[actual].siguienteBloque;
+ 
+        vaciarBloque(&disco->bloques[actual]);
+ 
+        actual = siguiente;
+    }
+ 
+    disco->bloquesLibres += archivo->cantidadBloquesAsignados;
+}
+
+//función específica para liberar los bloques de un archivo cuando la asignación es indexada
+void liberarIndexada(Disco *disco, const Archivo *archivo) {
+ 
+    int indice = archivo->bloqueInicial;
+ 
+    while (indice != -1) {
+ 
+        Bloque *bloqueIndice = &disco->bloques[indice];
+ 
+        for (int j = 0; j < bloqueIndice->cantidadReferencias; j++) {
+            vaciarBloque(&disco->bloques[bloqueIndice->referencias[j]]);
+        }
+ 
+        int siguiente = bloqueIndice->siguienteBloque; // se lee antes de vaciar el bloque indice
+ 
+        vaciarBloque(bloqueIndice);
+ 
+        indice = siguiente;
+    }
+ 
+    disco->bloquesLibres += archivo->cantidadBloquesAsignados;
+}
+
 
 //Función general que libera un archivo en función del tipo de asignación elegida en la configuración inicial
 void liberarArchivo(Disco *disco, const Archivo *archivo, const Configuracion *config) {
@@ -410,16 +627,26 @@ void liberarArchivo(Disco *disco, const Archivo *archivo, const Configuracion *c
             break;
  
         case ENLAZADA:
+            liberarEnlazada(disco, archivo);
+            break;
+ 
         case INDEXADA:
+            liberarIndexada(disco, archivo);
+            break;
+ 
         default:
-            // Aca deberían ir las funciones para liberar un archivo para la asignación enlazada e indexada 
-            fprintf(stderr, "Error: mecanismo de liberacion aun no implementado.\n");
+            fprintf(stderr, "Error: mecanismo de liberacion invalido.\n");
             exit(EXIT_FAILURE);
     }
 }
 
-//Con esta función se liberará la memoria reservada para el disco y se restablecerán los atributos de la estructura Disco a sus valores iniciales
+//Con esta función se libera la memoria reservada para el arreglo de bloques del disco y los arreglos de referencias de los bloques índice que sigan asignados al terminar la simulación
 void liberarDisco(Disco *disco) {
+
+    // Se liberan los arreglos de referencias de los bloques indice que sigan asignados al terminar la simulacion
+    for (int i = 0; i < disco->cantidadBloques; i++) {
+        free(disco->bloques[i].referencias);
+    }
 
     // Se libera la memoria reservada para el arreglo de bloques
     free(disco->bloques);
